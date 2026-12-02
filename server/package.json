@@ -1,0 +1,13 @@
+{
+  "name": "reporty-server",
+  "private": true,
+  "type": "module",
+  "description": "Čistý Node.js bez frameworku a bez jedinej závislosti",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js"
+  }
+}

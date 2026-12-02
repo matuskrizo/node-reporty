@@ -1,0 +1,17 @@
+{
+  "name": "reporty",
+  "private": true,
+  "description": "Spracovanie veľkých CSV – streamy, worker threads, SSE + React",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,client -c blue,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
+    "build": "npm run build -w client",
+    "start": "npm start -w server"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}
