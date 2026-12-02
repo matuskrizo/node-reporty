@@ -30,6 +30,10 @@ export class JobManager extends EventEmitter {
     return this.#running;
   }
 
+  get queued() {
+    return this.#queue.length;
+  }
+
   list() {
     return [...this.#jobs.values()].reverse().map((job) => toPublic(job));
   }

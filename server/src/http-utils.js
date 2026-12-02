@@ -4,15 +4,17 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 export class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, headers = {}) {
     super(message);
     this.status = status;
+    this.headers = headers; // napr. Retry-After pri 503
   }
 }
 
-export function sendJson(res, status, data) {
+export function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
+    ...extraHeaders,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body), // dĺžka v BAJTOCH, nie v znakoch (diakritika!)
   });

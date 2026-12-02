@@ -16,6 +16,13 @@ import { sanitizeFileName, saveUpload } from './upload.js';
 
 const PORT = Number(process.env.PORT ?? 3002);
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024; // 200 MB
+// 🔒 Limity, aby server nezahltil jeden používateľ (alebo bot) – každá vec, ktorú klient vie
+// spustiť opakovane (upload, úloha, otvorené spojenie), musí mať strop.
+const MAX_QUEUED_JOBS = 10;
+const MAX_CONCURRENT_UPLOADS = 3;
+const MAX_SSE_CLIENTS = 50;
+let activeUploads = 0;
+let sseClients = 0;
 const UPLOAD_DIR = path.join(os.tmpdir(), 'reporty-uploads');
 const CLIENT_DIST = path.resolve(import.meta.dirname, '../../client/dist');
 
@@ -58,9 +65,21 @@ router.get('/api/sample.csv', async (req, res, { query }) => {
 
 // Nahratie CSV: telo požiadavky je priamo obsah súboru (Content-Type: text/csv).
 router.post('/api/jobs', async (req, res, { query }) => {
+  // 503 + Retry-After = "teraz nie, skús o chvíľu" – klient (aj prehliadač) vie, kedy to skúsiť znova.
+  if (jobs.queued >= MAX_QUEUED_JOBS || activeUploads >= MAX_CONCURRENT_UPLOADS) {
+    throw new HttpError(503, 'Server je práve vyťažený, skús to o chvíľu', { 'Retry-After': '10' });
+  }
+
   const id = randomUUID().slice(0, 8);
   const filePath = path.join(UPLOAD_DIR, `${id}.csv`);
-  const { size, sha256 } = await saveUpload(req, filePath, { maxBytes: MAX_UPLOAD_BYTES });
+  activeUploads++;
+  let saved;
+  try {
+    saved = await saveUpload(req, filePath, { maxBytes: MAX_UPLOAD_BYTES });
+  } finally {
+    activeUploads--; // vo finally, aby sa počítadlo znížilo aj pri chybe
+  }
+  const { size, sha256 } = saved;
 
   const job = jobs.add({
     id,
@@ -96,6 +115,11 @@ router.get('/api/jobs/:id/report.csv', async (req, res, { params }) => {
 // Server-Sent Events: jedno dlho otvorené HTTP spojenie, cez ktoré server posiela aktualizácie.
 // Jednoduchšie ako WebSocket, keď dáta tečú len smerom server → prehliadač.
 router.get('/api/events', (req, res) => {
+  // Každé SSE spojenie je otvorený socket + listener – bez stropu by sa dali vyčerpať.
+  if (sseClients >= MAX_SSE_CLIENTS) {
+    throw new HttpError(503, 'Príliš veľa otvorených spojení', { 'Retry-After': '30' });
+  }
+  sseClients++;
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -112,6 +136,7 @@ router.get('/api/events', (req, res) => {
   req.on('close', () => {
     jobs.off('update', onUpdate);
     clearInterval(keepAlive);
+    sseClients--;
   });
 });
 
@@ -136,9 +161,14 @@ const server = http.createServer(async (req, res) => {
     const status = err.status ?? 500;
     if (status >= 500) console.error(err);
     if (res.headersSent) return res.destroy(); // odpoveď už tečie, hlavičky sa nedajú zmeniť
-    sendJson(res, status, { error: status >= 500 ? 'Interná chyba servera' : err.message });
+    sendJson(res, status, { error: status >= 500 && status !== 503 ? 'Interná chyba servera' : err.message }, err.headers);
   }
 });
+
+// 🔒 Timeouty proti "Slowloris" útoku (klient posiela hlavičky/dáta extrémne pomaly a drží spojenia).
+server.headersTimeout = 20_000; // hlavičky musia prísť do 20 s
+server.requestTimeout = 10 * 60_000; // celá požiadavka (aj 200 MB upload) do 10 min
+server.timeout = 0; // nečinnosť socketu neriešime globálne – SSE spojenia sú dlho "tiché"
 
 server.listen(PORT, () => {
   console.log(`📊 Reporty server beží na http://localhost:${PORT}`);
