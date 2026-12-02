@@ -10,6 +10,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createRouter, HttpError, sendJson, serveStatic } from './http-utils.js';
 import { JobManager } from './jobs.js';
+import { reportCsv } from './report.js';
 import { sampleCsv } from './sample.js';
 import { sanitizeFileName, saveUpload } from './upload.js';
 
@@ -152,13 +153,3 @@ function shutdown(signal) {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
-
-// ── Report ako CSV (s ; a desatinnou čiarkou, aby ho slovenský Excel otvoril správne) ──
-function* reportCsv(result) {
-  const n = (x) => x.toFixed(2).replace('.', ',');
-  yield '﻿'; // BOM → Excel spozná UTF-8 a diakritiku
-  yield 'Sekcia;Názov;Príjmy;Výdavky;Počet transakcií\n';
-  for (const c of result.categories) yield `Kategória;${c.name};${n(c.income)};${n(c.expense)};${c.count}\n`;
-  for (const m of result.months) yield `Mesiac;${m.month};${n(m.income)};${n(m.expense)};${m.count}\n`;
-  yield `Spolu;;${n(result.totals.income)};${n(result.totals.expense)};${result.rows}\n`;
-}
