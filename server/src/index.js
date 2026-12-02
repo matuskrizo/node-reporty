@@ -38,6 +38,31 @@ loopDelay.enable();
 
 const router = createRouter();
 
+// ── Validácia parametrov z URL ────────────────────────────────────────────────
+// Radšej jasná chyba 400, než potichu "opraviť" nezmyselný vstup – klient sa dozvie, čo spravil zle.
+const JOB_ID = /^[0-9a-f]{8}$/;
+
+function parseRows(value) {
+  if (value === null) return 100_000;
+  const rows = Number(value);
+  if (!Number.isInteger(rows) || rows < 10 || rows > 2_000_000) {
+    throw new HttpError(400, 'Parameter rows musí byť celé číslo od 10 do 2 000 000');
+  }
+  return rows;
+}
+
+function parseMode(value) {
+  if (value === null || value === 'worker') return 'worker';
+  if (value === 'main') return 'main';
+  throw new HttpError(400, 'Parameter mode môže byť len "worker" alebo "main"');
+}
+
+function findJob(id) {
+  const job = JOB_ID.test(id) && jobs.get(id);
+  if (!job) throw new HttpError(404, 'Úloha neexistuje');
+  return job;
+}
+
 router.get('/api/health', (req, res) => {
   const mem = process.memoryUsage();
   sendJson(res, 200, {
@@ -55,7 +80,7 @@ router.get('/api/health', (req, res) => {
 
 // Ukážkové CSV: generátor → Readable stream → HTTP odpoveď. Pamäť zostáva nízka aj pri 2 mil. riadkov.
 router.get('/api/sample.csv', async (req, res, { query }) => {
-  const rows = Math.min(2_000_000, Math.max(10, Number(query.get('rows')) || 100_000));
+  const rows = parseRows(query.get('rows'));
   res.writeHead(200, {
     'Content-Type': 'text/csv; charset=utf-8',
     'Content-Disposition': `attachment; filename="transakcie-${rows}.csv"`,
@@ -65,6 +90,7 @@ router.get('/api/sample.csv', async (req, res, { query }) => {
 
 // Nahratie CSV: telo požiadavky je priamo obsah súboru (Content-Type: text/csv).
 router.post('/api/jobs', async (req, res, { query }) => {
+  const mode = parseMode(query.get('mode')); // overiť ešte pred prijatím súboru
   // 503 + Retry-After = "teraz nie, skús o chvíľu" – klient (aj prehliadač) vie, kedy to skúsiť znova.
   if (jobs.queued >= MAX_QUEUED_JOBS || activeUploads >= MAX_CONCURRENT_UPLOADS) {
     throw new HttpError(503, 'Server je práve vyťažený, skús to o chvíľu', { 'Retry-After': '10' });
@@ -87,7 +113,7 @@ router.post('/api/jobs', async (req, res, { query }) => {
     size,
     sha256,
     fileName: sanitizeFileName(query.get('name')),
-    mode: query.get('mode') === 'main' ? 'main' : 'worker',
+    mode,
   });
 
   // 202 Accepted = "prijal som to, ale ešte to nie je hotové"
@@ -97,14 +123,12 @@ router.post('/api/jobs', async (req, res, { query }) => {
 router.get('/api/jobs', (req, res) => sendJson(res, 200, jobs.list()));
 
 router.get('/api/jobs/:id', (req, res, { params }) => {
-  const job = jobs.get(params.id);
-  if (!job) throw new HttpError(404, 'Úloha neexistuje');
-  sendJson(res, 200, job);
+  sendJson(res, 200, findJob(params.id));
 });
 
 router.get('/api/jobs/:id/report.csv', async (req, res, { params }) => {
-  const job = jobs.get(params.id);
-  if (!job?.result) throw new HttpError(404, 'Report ešte nie je hotový');
+  const job = findJob(params.id);
+  if (!job.result) throw new HttpError(409, 'Report ešte nie je hotový');
   res.writeHead(200, {
     'Content-Type': 'text/csv; charset=utf-8',
     'Content-Disposition': `attachment; filename="report-${job.id}.csv"`,
@@ -141,8 +165,19 @@ router.get('/api/events', (req, res) => {
 });
 
 // ── HTTP server ────────────────────────────────────────────────────────────────
+// 🔒 Bezpečnostné hlavičky pre každú odpoveď (pri čistom node:http si ich musíme nastaviť sami).
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+};
+
 const server = http.createServer(async (req, res) => {
   const started = performance.now();
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
   if (!req.url.startsWith('/api/health')) {
     res.on('finish', () =>
       console.log(`${req.method} ${req.url} → ${res.statusCode} (${(performance.now() - started).toFixed(1)} ms)`),
