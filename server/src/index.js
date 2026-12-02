@@ -11,7 +11,7 @@ import { pipeline } from 'node:stream/promises';
 import { createRouter, HttpError, sendJson, serveStatic } from './http-utils.js';
 import { JobManager } from './jobs.js';
 import { sampleCsv } from './sample.js';
-import { saveUpload } from './upload.js';
+import { sanitizeFileName, saveUpload } from './upload.js';
 
 const PORT = Number(process.env.PORT ?? 3002);
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024; // 200 MB
@@ -66,7 +66,7 @@ router.post('/api/jobs', async (req, res, { query }) => {
     filePath,
     size,
     sha256,
-    fileName: (query.get('name') || 'upload.csv').slice(0, 120),
+    fileName: sanitizeFileName(query.get('name')),
     mode: query.get('mode') === 'main' ? 'main' : 'worker',
   });
 
