@@ -5,6 +5,10 @@ import { processCsv } from './processor.js';
 
 const MAX_JOBS_KEPT = 20;
 
+const FRIENDLY_ERRORS = {
+  ERR_WORKER_OUT_OF_MEMORY: 'Spracovanie prekročilo pamäťový limit (je v súbore extrémne dlhý riadok?)',
+};
+
 /**
  * Jednoduchá fronta úloh (job queue).
  *
@@ -19,10 +23,20 @@ export class JobManager extends EventEmitter {
   #queue = [];
   #running = 0;
   #concurrency;
+  #timeoutMs;
+  #memoryLimitMb;
 
-  constructor({ concurrency = 2 } = {}) {
+  /**
+   * @param {object} options
+   * @param {number} options.concurrency  koľko úloh beží naraz
+   * @param {number} options.timeoutMs    po koľkých ms sa úloha natvrdo zastaví
+   * @param {number} options.memoryLimitMb  max. heap jedného workera
+   */
+  constructor({ concurrency = 2, timeoutMs = 2 * 60_000, memoryLimitMb = 256 } = {}) {
     super();
     this.#concurrency = concurrency;
+    this.#timeoutMs = timeoutMs;
+    this.#memoryLimitMb = memoryLimitMb;
     this.setMaxListeners(100); // každý otvorený prehliadač = 1 listener
   }
 
@@ -82,9 +96,11 @@ export class JobManager extends EventEmitter {
     this.#emitUpdate(job);
 
     let settled = false;
+    let timer;
     const finish = (patch) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       Object.assign(job, patch, { durationMs: Math.round(performance.now() - started) });
       if (job.status === 'done') job.progress = 1;
       this.#running--;
@@ -101,6 +117,7 @@ export class JobManager extends EventEmitter {
 
     if (job.mode === 'main') {
       // Spracovanie priamo v hlavnom vlákne – pre porovnanie. Sleduj "event loop lag" v hlavičke appky.
+      // Pozn.: tu nemáme ako vynútiť pamäťový ani časový limit – ďalší dôvod, prečo ťažkú prácu dávať do workera.
       processCsv(job.filePath, { fileSize: job.size, onProgress }).then(
         (result) => finish({ status: 'done', result, rows: result.rows }),
         (err) => finish({ status: 'failed', error: err.message }),
@@ -110,12 +127,23 @@ export class JobManager extends EventEmitter {
 
     const worker = new Worker(new URL('./worker.js', import.meta.url), {
       workerData: { filePath: job.filePath, fileSize: job.size },
+      // Strop haldy workera ako dodatočná poistka: ak ho prekročí, spadne len worker, nie celý server.
+      // ⚠️ Pozor: pri testoch na Node 22.23 sa tento limit v praxi neuplatnil. Preto sa naň nespoliehame
+      // a skutočnú ochranu robia explicitné limity v processor.js (dĺžka riadku, počet kategórií/mesiacov).
+      resourceLimits: { maxOldGenerationSizeMb: this.#memoryLimitMb },
     });
+
+    // 🔒 Časový limit: zaseknutá alebo extrémne pomalá úloha neblokuje frontu donekonečna.
+    timer = setTimeout(() => {
+      finish({ status: 'failed', error: `Spracovanie trvalo dlhšie ako ${Math.round(this.#timeoutMs / 1000)} s` });
+      worker.terminate();
+    }, this.#timeoutMs);
+
     worker.on('message', (msg) => {
       if (msg.type === 'progress') onProgress(msg);
       if (msg.type === 'done') finish({ status: 'done', result: msg.result, rows: msg.result.rows });
     });
-    worker.on('error', (err) => finish({ status: 'failed', error: err.message }));
+    worker.on('error', (err) => finish({ status: 'failed', error: FRIENDLY_ERRORS[err.code] ?? err.message }));
     worker.on('exit', (code) => {
       if (code !== 0) finish({ status: 'failed', error: `Worker skončil s kódom ${code}` });
     });

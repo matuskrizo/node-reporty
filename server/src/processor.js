@@ -1,5 +1,11 @@
 import { createReadStream } from 'node:fs';
-import readline from 'node:readline';
+
+// 🔒 Najdlhší povolený riadok. Bežný riadok výpisu má pár sto znakov.
+export const MAX_LINE_LENGTH = 64 * 1024;
+// 🔒 Počet rôznych kategórií a mesiacov určuje, koľko pamäte zaberú výsledky. Bez stropu by súbor
+// s miliónom unikátnych kategórií nafúkol pamäť aj veľkosť odpovede pre prehliadač.
+export const MAX_CATEGORIES = 500;
+export const MAX_MONTHS = 600; // 50 rokov
 
 /**
  * Prečíta CSV s transakciami a spočíta štatistiky.
@@ -9,8 +15,7 @@ import readline from 'node:readline';
  * Výpočet je ale CPU práca, preto ho štandardne púšťame vo worker vlákne (viď worker.js).
  */
 export async function processCsv(filePath, { fileSize, onProgress = () => {} }) {
-  const input = createReadStream(filePath, { highWaterMark: 1024 * 1024 });
-  const lines = readline.createInterface({ input, crlfDelay: Infinity });
+  const input = createReadStream(filePath, { highWaterMark: 1024 * 1024, encoding: 'utf8' });
 
   let separator = null;
   let columns = null;
@@ -25,59 +30,67 @@ export async function processCsv(filePath, { fileSize, onProgress = () => {} }) 
   let topExpenses = [];
   let lastProgressAt = 0;
 
-  for await (const rawLine of lines) {
-    if (!rawLine.trim()) continue;
+  for await (const batch of readLines(input)) {
+    for (const rawLine of batch) {
+      if (!rawLine.trim()) continue;
 
-    if (!columns) {
-      const headerLine = rawLine.replace(/^﻿/, ''); // BOM, ktorý pridáva Excel
-      separator = headerLine.includes(';') ? ';' : ',';
-      columns = resolveColumns(splitCsvLine(headerLine, separator));
-      continue;
-    }
-
-    const fields = splitCsvLine(rawLine, separator);
-    const date = parseDate(fields[columns.date]);
-    const amount = parseAmount(fields[columns.amount]);
-    if (!date || amount === null) {
-      invalid++;
-      continue;
-    }
-
-    rows++;
-    const cents = Math.round(amount * 100);
-    const category = (columns.category >= 0 && fields[columns.category]?.trim()) || 'Nezaradené';
-    const month = date.slice(0, 7);
-
-    const cat = categories.get(category) ?? { name: category, income: 0, expense: 0, count: 0 };
-    const mon = months.get(month) ?? { month, income: 0, expense: 0, count: 0 };
-    cat.count++;
-    mon.count++;
-    if (cents >= 0) {
-      income += cents;
-      cat.income += cents;
-      mon.income += cents;
-    } else {
-      expense += -cents;
-      cat.expense += -cents;
-      mon.expense += -cents;
-      if (topExpenses.length < 5 || cents < topExpenses.at(-1).cents) {
-        const description = columns.description >= 0 ? fields[columns.description]?.trim() : '';
-        topExpenses.push({ date, description, category, cents });
-        topExpenses = topExpenses.sort((a, b) => a.cents - b.cents).slice(0, 5);
+      if (!columns) {
+        const headerLine = rawLine.replace(/^﻿/, ''); // BOM, ktorý pridáva Excel
+        separator = headerLine.includes(';') ? ';' : ',';
+        columns = resolveColumns(splitCsvLine(headerLine, separator));
+        continue;
       }
-    }
-    categories.set(category, cat);
-    months.set(month, mon);
 
-    if (!minDate || date < minDate) minDate = date;
-    if (!maxDate || date > maxDate) maxDate = date;
+      const fields = splitCsvLine(rawLine, separator);
+      const date = parseDate(fields[columns.date]);
+      const amount = parseAmount(fields[columns.amount]);
+      if (!date || amount === null) {
+        invalid++;
+        continue;
+      }
 
-    // Priebežný stav posielame max. ~10× za sekundu – inak by sme zahltili posielanie správ.
-    if ((rows & 1023) === 0) {
-      const now = Date.now();
-      if (now - lastProgressAt > 100) {
-        lastProgressAt = now;
-        onProgress({ rows, progress: Math.min(1, input.bytesRead / fileSize) });
+      rows++;
+      const cents = Math.round(amount * 100);
+      const category = (columns.category >= 0 && fields[columns.category]?.trim()) || 'Nezaradené';
+      const month = date.slice(0, 7);
+
+      if (!categories.has(category) && categories.size >= MAX_CATEGORIES) {
+        throw new Error(`Súbor má viac ako ${MAX_CATEGORIES} rôznych kategórií – je stĺpec s kategóriou správny?`);
+      }
+      if (!months.has(month) && months.size >= MAX_MONTHS) {
+        throw new Error(`Transakcie pokrývajú viac ako ${MAX_MONTHS} mesiacov – skontroluj stĺpec s dátumom`);
+      }
+      const cat = categories.get(category) ?? { name: category.slice(0, 100), income: 0, expense: 0, count: 0 };
+      const mon = months.get(month) ?? { month, income: 0, expense: 0, count: 0 };
+      cat.count++;
+      mon.count++;
+      if (cents >= 0) {
+        income += cents;
+        cat.income += cents;
+        mon.income += cents;
+      } else {
+        expense += -cents;
+        cat.expense += -cents;
+        mon.expense += -cents;
+        if (topExpenses.length < 5 || cents < topExpenses.at(-1).cents) {
+          const description = columns.description >= 0 ? fields[columns.description]?.trim() : '';
+          topExpenses.push({ date, description, category, cents });
+          topExpenses = topExpenses.sort((a, b) => a.cents - b.cents).slice(0, 5);
+        }
+      }
+      categories.set(category, cat);
+      months.set(month, mon);
+
+      if (!minDate || date < minDate) minDate = date;
+      if (!maxDate || date > maxDate) maxDate = date;
+
+      // Priebežný stav posielame max. ~10× za sekundu – inak by sme zahltili posielanie správ.
+      if ((rows & 1023) === 0) {
+        const now = Date.now();
+        if (now - lastProgressAt > 100) {
+          lastProgressAt = now;
+          onProgress({ rows, progress: Math.min(1, input.bytesRead / fileSize) });
+        }
       }
     }
   }
@@ -102,6 +115,34 @@ export async function processCsv(filePath, { fileSize, onProgress = () => {} }) 
 }
 
 // ── Pomocné funkcie ────────────────────────────────────────────────────────────
+
+/**
+ * Rozdelí stream na riadky (po dávkach – jedna dávka = riadky z jedného 1 MB kúsku súboru).
+ *
+ * Prečo nie node:readline? Ten si riadok skladá v pamäti, kým nenájde \n – súbor so 150 MB
+ * na jednom riadku by tak zabral stovky MB (a to mimo limitu haldy workera!). Tu si držíme
+ * najviac MAX_LINE_LENGTH znakov nedokončeného riadku a pri prekročení končíme chybou.
+ * `encoding: 'utf8'` na streame zaručí, že sa viacbajtové znaky (š, €) nerozseknú medzi kúskami.
+ */
+async function* readLines(input) {
+  let rest = '';
+  let lineNumber = 0;
+  for await (const chunk of input) {
+    const parts = (rest + chunk).split('\n');
+    rest = parts.pop();
+    for (const line of parts) {
+      lineNumber++;
+      if (line.length > MAX_LINE_LENGTH) throw lineTooLong(lineNumber);
+    }
+    if (rest.length > MAX_LINE_LENGTH) throw lineTooLong(lineNumber + 1);
+    yield parts.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  }
+  if (rest) yield [rest.endsWith('\r') ? rest.slice(0, -1) : rest];
+}
+
+function lineTooLong(lineNumber) {
+  return new Error(`Riadok ${lineNumber} je dlhší ako ${MAX_LINE_LENGTH / 1024} kB – toto nevyzerá ako CSV s transakciami`);
+}
 
 const COLUMN_NAMES = {
   date: ['date', 'datum', 'datum transakcie', 'datum zauctovania', 'booking date'],
